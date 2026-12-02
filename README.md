@@ -203,3 +203,20 @@ Deletion is permanent. There is no recovery once a request is approved and proce
 | Missing column error on load | The CSV headers must include `batch_start`, `batch_end`, `batch_size` (or `batch_msgs`), and `max_hour`. Rename the column in the CSV or the search. |
 | Request counts in the UI don't match `batch_size` | The filter expression in the script differs from the one in the Step 1 search, or the timestamp type doesn't match. |
 | Last few messages not deleted | The final row's `batch_end` may land exactly on the last message's second. Add one second to the last row and create one more request for it. |
+
+
+---
+
+## Example: live run
+
+A complete live run that creates five deletion requests. Names, paths, IDs and the query are placeholders.
+
+<details>
+<summary><strong>Show terminal output</strong></summary>
+
+```console
+$ python3 sumo_bulk_deletion_requests.py
+...full output...
+```
+
+</details>
