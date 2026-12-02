@@ -1,5 +1,5 @@
 # Disclaimer
-Provided as-is, not an officially supported Sumo Logic product, test with --dry-run first, and deletions are permanent once approved. Add a LICENSE file too. MIT is common for small tools like this.
+Provided as-is, not an officially supported Sumo Logic product, test with --dry-run first, and deletions are permanent once approved.
 
 # Sumo Logic Bulk Deletion Request Creator
 
