@@ -216,6 +216,93 @@ A complete live run that creates five deletion requests. Names, paths, IDs and t
 
 ```console
 $ python3 sumo_bulk_deletion_requests.py
+================================================================
+ Sumo Logic Bulk Deletion Request Creator
+================================================================
+
+Step 1: CSV file
+Enter the full path to the exported CSV. You can drag the file into this window.
+CSV path: /Users/you/Downloads/search-results-2026-12-02T09_00_00.000-0800.csv
+  Loaded 5 row(s) from search-results-2026-12-02T09_00_00.000-0800.csv
+
+Step 2: Naming convention
+Enter the base name every request will share. The script adds
+-PART1, -PART2, -PART3 and so on to the end of it, in CSV row order.
+Example: base name 'origin-1234-2026004-MAY' produces
+  origin-1234-2026004-MAY-PART1
+  origin-1234-2026004-MAY-PART2
+Base name: EXAMPLE-0000-2026-DEC
+Starting part number [1]: 1
+
+Step 3: Reason
+Enter the reason for these deletions. It is added as the description
+(the Reason field) on every request, and approvers will see it.
+Reason: Remove test data ingested in error
+
+Step 4: Filter expression
+Enter the filter expression that identifies the data to delete. The same
+expression is used for every request; only the time range changes per row.
+Allowed operators include where, parse, matches, lookup, contains, in, if.
+Paste it on one line, or enter several lines and finish with an empty line.
+> (_collector=example_collector) AND severity | where severity = "INFO"
+>
+
+Step 5: Options
+Parsing:
+  1. Auto Parse (default)
+  2. Manual
+Choose a number: 1
+Timestamp the CSV time ranges refer to (the API supports Message Time and Receipt Time):
+  1. Message Time (default)
+  2. Receipt Time
+Choose a number: 1
+Time zone for CSV timestamps that have no offset (epoch values ignore this) [UTC]:
+
+Summary
+  Requests to create : 5
+  First              : EXAMPLE-0000-2026-DEC-PART1  (2026-12-01 20:56:06 UTC to 2026-12-01 20:57:15 UTC)
+  Last               : EXAMPLE-0000-2026-DEC-PART5  (2026-12-02 01:30:01 UTC to 2026-12-02 01:30:09 UTC)
+  Reason             : Remove test data ingested in error
+  Filter             : (_collector=example_collector) AND severity | where severity = "INFO"
+  Pacing             : 1 create every 5s (about 0 min 25s)
+
+Sumo Logic connection
+Which deployment is the org on?
+  1. US1  https://api.sumologic.com (default)
+  2. US2  https://api.us2.sumologic.com
+  3. EU   https://api.eu.sumologic.com
+  4. DE   https://api.de.sumologic.com
+  5. CA   https://api.ca.sumologic.com
+  6. AU   https://api.au.sumologic.com
+  7. CH   https://api.ch.sumologic.com
+  8. JP   https://api.jp.sumologic.com
+  9. KR   https://api.kr.sumologic.com
+  10. FED  https://api.fed.sumologic.com
+  11. ESC  https://api.esc.sumologic.com
+Choose a number: 1
+
+Checking GET https://api.sumologic.com/api/v1/dataDeletionRules ...
+Endpoint and credentials work.
+
+No existing requests returned. Full response:
+{
+  "deletionRulesList": [],
+  "next": null
+}
+
+Once approved, deleted data cannot be recovered.
+Create 5 deletion request(s) now? [y/N]: y
+
+[1/5] Creating EXAMPLE-0000-2026-DEC-PART1 ... EXAMPLE-0000-2026-DEC-PART1 has been created (id DELETE-00000000-0000000000001)
+[2/5] Creating EXAMPLE-0000-2026-DEC-PART2 ... EXAMPLE-0000-2026-DEC-PART2 has been created (id DELETE-00000000-0000000000002)
+[3/5] Creating EXAMPLE-0000-2026-DEC-PART3 ... EXAMPLE-0000-2026-DEC-PART3 has been created (id DELETE-00000000-0000000000003)
+[4/5] Creating EXAMPLE-0000-2026-DEC-PART4 ... EXAMPLE-0000-2026-DEC-PART4 has been created (id DELETE-00000000-0000000000004)
+[5/5] Creating EXAMPLE-0000-2026-DEC-PART5 ... EXAMPLE-0000-2026-DEC-PART5 has been created (id DELETE-00000000-0000000000005)
+
+================================================================
+ Created: 5    Failed: 0
+================================================================
+Created log: /Users/you/Downloads/search-results-2026-12-02T09_00_00.000-0800_created_20261202-090530.csv
 ...full output...
 ```
 
