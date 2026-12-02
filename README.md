@@ -1,3 +1,6 @@
+# Disclaimer
+Provided as-is, not an officially supported Sumo Logic product, test with --dry-run first, and deletions are permanent once approved. Add a LICENSE file too. MIT is common for small tools like this.
+
 # Sumo Logic Bulk Deletion Request Creator
 
 `sumo_bulk_deletion_requests.py` creates Sumo Logic data deletion requests in bulk through the Data Deletion Rules API. You give it a CSV of time ranges and one filter expression, and it creates one deletion request per CSV row, named in sequence (`<base>-PART1`, `<base>-PART2`, and so on).
