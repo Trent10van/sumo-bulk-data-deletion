@@ -1,3 +1,19 @@
+> [!WARNING]
+> **Disclaimer**
+>
+> This tool is provided as-is, without warranty of any kind, and is not an official or supported Sumo Logic product. It is not covered by Sumo Logic Support, SLAs or product documentation.
+>
+> Deletion requests created by this tool permanently remove data once they are approved and processed. Deleted data cannot be recovered by you or by Sumo Logic.
+>
+> You are responsible for:
+> - Reviewing the filter expression, time range and every request before it is approved
+> - Running `--dry-run` and a small test before any full run
+> - Confirming that deleting the data meets your organization's retention, legal hold and compliance requirements
+> - Securing the access keys used with this tool and removing them when the work is complete
+>
+>
+> By using this tool, you accept full responsibility for any data deleted as a result.
+
 # Sumo Logic Bulk Deletion Request Creator
 
 `sumo_bulk_deletion_requests.py` creates Sumo Logic data deletion requests in bulk. You give it a filter expression and a time range. It runs a batching search through the Search Job API, splits the matching data into batches that each stay under the per-request message limit, and creates one deletion request per batch through the Data Deletion Rules API, named in sequence (`<base>-PART1`, `<base>-PART2`, and so on).
