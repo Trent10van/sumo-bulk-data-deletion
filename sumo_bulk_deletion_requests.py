@@ -2,16 +2,17 @@
 """
 Sumo Logic Bulk Deletion Request Creator
 
-Reads a CSV of time ranges (batch_start, batch_end, batch_size, max_hour),
-creates one deletion request per row through the Sumo Logic Data Deletion
-Rules API, and paces creates at one call every 5 seconds.
+Runs a batching search through the Sumo Logic Search Job API (or loads a CSV
+of batches exported earlier), then creates one deletion request per batch
+through the Data Deletion Rules API, paced at one call every 5 seconds.
 
 Any rows that fail to create are written to a new CSV in the same format
 as the input so you can rerun just those.
 
 Usage:
     python3 sumo_bulk_deletion_requests.py              # normal run
-    python3 sumo_bulk_deletion_requests.py --dry-run    # build payloads, send nothing
+    python3 sumo_bulk_deletion_requests.py --dry-run    # run the search, build payloads, create nothing
+    python3 sumo_bulk_deletion_requests.py --csv FILE   # skip the search, use a batches CSV
     python3 sumo_bulk_deletion_requests.py --check      # verify endpoint + auth, show an existing request
 
 Credentials:
@@ -25,8 +26,10 @@ import argparse
 import base64
 import csv
 import getpass
+import http.cookiejar
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -116,7 +119,8 @@ def ask(prompt, default=None):
 def ask_choice(title, options, default_key):
     """options: dict key -> label. Returns the chosen key."""
     keys = list(options)
-    print(title)
+    if title:
+        print(title)
     for i, k in enumerate(keys, 1):
         label = options[k] + (" (default)" if k == default_key else "")
         print(f"  {i}. {label}")
@@ -251,6 +255,10 @@ def write_failed_csv(src_path, fieldnames, raw_rows):
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
+# The Search Job API requires the session cookies from the create call on later calls.
+OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+
 def api_call(base_url, method, path, access_id, access_key, body=None):
     token = base64.b64encode(f"{access_id}:{access_key}".encode()).decode()
     data = json.dumps(body).encode() if body is not None else None
@@ -260,7 +268,7 @@ def api_call(base_url, method, path, access_id, access_key, body=None):
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with OPENER.open(req, timeout=120) as resp:
             text = resp.read().decode("utf-8", "replace")
             return resp.status, text, resp.headers
     except urllib.error.HTTPError as e:
@@ -268,6 +276,8 @@ def api_call(base_url, method, path, access_id, access_key, body=None):
         return e.code, text, e.headers
     except urllib.error.URLError as e:
         return None, f"Connection error: {e.reason}", {}
+    except (OSError, ValueError) as e:  # dropped connections, timeouts
+        return None, f"Connection error: {e}", {}
 
 
 def error_summary(text):
@@ -363,12 +373,334 @@ def run_check():
 
 
 # ---------------------------------------------------------------------------
+# Batching search (Search Job API)
+# ---------------------------------------------------------------------------
+SEARCH_JOBS_PATH = "/api/v1/search/jobs"
+SLICES = {"1s": 1000, "1m": 60000, "1h": 3600000}
+DEFAULT_BATCH_SIZE = 900_000  # 10% under the documented 1,000,000 limit
+SEARCH_POLL_SECONDS = 5
+
+BATCH_QUERY_TEMPLATE = """{filter}
+| timeslice {slice}
+| count by _timeslice
+| sort by _timeslice asc
+| accum _count as running_total
+| floor((running_total - _count) / {batch_size}) as batch
+| min(_timeslice) as batch_start_ms, max(_timeslice) as last_slice_ms, sum(_count) as batch_size, max(_count) as max_hour by batch
+| last_slice_ms + {slice_ms} as batch_end_ms
+| formatDate(toLong(batch_start_ms), "yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC") as batch_start
+| formatDate(toLong(batch_end_ms), "yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC") as batch_end
+| fields batch, batch_start, batch_end, batch_size, max_hour
+| sort by batch asc"""
+
+BATCH_FIELDS = ["batch", "batch_start", "batch_end", "batch_size", "max_hour"]
+RELATIVE_UNITS = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
+
+
+NAIVE_FORMATS = (
+    "%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y",
+    "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d",
+)
+
+
+def parse_time_input(value, now_ms):
+    """Returns epoch ms (int) for 'now', relative values (-30m, -24h, -7d, -2w), epoch values and
+    timestamps with an offset or Z. Returns a naive datetime for times with no zone, such as
+    11/29/2026 7:13:01 AM, so the caller can apply the time zone the user picks."""
+    v = " ".join(value.strip().split())
+    low = v.lower()
+    if low == "now":
+        return now_ms
+    m = re.fullmatch(r"-(\d+)\s*([mhdw])", low)
+    if m:
+        return now_ms - int(m.group(1)) * RELATIVE_UNITS[m.group(2)]
+    if is_epoch(v):
+        return to_epoch_ms(v, timezone.utc)
+    for fmt in NAIVE_FORMATS:
+        try:
+            return datetime.strptime(v.upper() if "%p" in fmt else v, fmt)
+        except ValueError:
+            continue
+    try:
+        iso = v[:-1] + "+00:00" if v.upper().endswith("Z") else v
+        dt = datetime.fromisoformat(iso.replace(" ", "T", 1))
+    except ValueError:
+        raise ValueError(f"Couldn't read '{value.strip()}'. Try 11/29/2026 7:13:01 AM, "
+                         "2026-11-29T12:13:01Z, or -24h.")
+    if dt.tzinfo is None:
+        return dt
+    return int(dt.timestamp() * 1000)
+
+
+def naive_to_ms(dt, zone):
+    """zone is None for this computer's local time zone, otherwise a tzinfo."""
+    if zone is None:
+        return int(dt.timestamp() * 1000)  # naive datetimes are treated as local time
+    return int(dt.replace(tzinfo=zone).timestamp() * 1000)
+
+
+def local_zone_label():
+    now = datetime.now().astimezone()
+    return f"{now.tzname()} (UTC{now.strftime('%z')[:3]}:{now.strftime('%z')[3:]})"
+
+
+def read_filter_expression():
+    print("Paste it on one line, or enter several lines and finish with an empty line.")
+    lines = []
+    while True:
+        line = input("> ")
+        # Drop prompt markers pasted in from examples or terminal output ("> ...").
+        # A filter line never starts with ">", so this can't change a real query.
+        line = re.sub(r"^\s*(>\s*)+", "", line)
+        if not line.strip():
+            if lines:
+                break
+            print(c("  A filter expression is required.", YELLOW))
+            continue
+        lines.append(line.rstrip())
+    query = "\n".join(lines)
+    batching = [l for l in lines if re.search(
+        r"\|\s*(timeslice|count\b|accum\b|sort by _timeslice|fields batch)", l, re.IGNORECASE)]
+    if batching:
+        print(c("  The filter includes batching lines, which the script adds itself:", YELLOW))
+        for l in batching:
+            print(c(f"    {l.strip()}", YELLOW))
+        print(c("  Enter only the lines that select the data to delete.", YELLOW))
+        return read_filter_expression()
+    if len(query) > MAX_QUERY_LEN:
+        raise SystemExit(c(f"Filter expression is {len(query)} characters; the API limit is {MAX_QUERY_LEN}.", RED))
+    return query
+
+
+def run_batch_search(base_url, access_id, access_key, query, from_ms, to_ms, by_receipt_time, parsing_mode):
+    """Runs the search job, waits for it, returns the aggregate records as a list of dicts."""
+    body = {"query": query, "from": from_ms, "to": to_ms, "timeZone": "UTC",
+            "byReceiptTime": by_receipt_time, "autoParsingMode": parsing_mode}
+    status, text, _ = api_call(base_url, "POST", SEARCH_JOBS_PATH, access_id, access_key, body)
+    if status not in (200, 201, 202):
+        hint = ""
+        if status in (401, 403):
+            hint = "\nThe key's role needs search access, and the Search Job API must be included in the org's plan."
+        raise SystemExit(c(f"Could not start the search (HTTP {status}): {error_summary(text)}{hint}", RED))
+    job_id = json.loads(text).get("id")
+    print(f"  Search job started (id {job_id}).")
+    job_path = f"{SEARCH_JOBS_PATH}/{job_id}"
+    try:
+        started = time.time()
+        while True:
+            time.sleep(SEARCH_POLL_SECONDS)
+            status, text, _ = api_call(base_url, "GET", job_path, access_id, access_key)
+            if status != 200:
+                raise SystemExit(c(f"Lost the search job (HTTP {status}): {error_summary(text)}", RED))
+            info = json.loads(text)
+            state = info.get("state", "")
+            elapsed = int(time.time() - started)
+            print(f"  {state.title():<24} messages scanned: {info.get('messageCount', 0):>14,}   "
+                  f"{elapsed}s", end="\r", flush=True)
+            if state == "DONE GATHERING RESULTS":
+                print()
+                break
+            if state in ("CANCELLED", "FORCE PAUSED"):
+                print()
+                raise SystemExit(c(f"The search ended in state '{state}'.", RED))
+        for w in info.get("pendingWarnings") or []:
+            print(c(f"  Search warning: {w}", YELLOW))
+        if info.get("pendingErrors"):
+            msg = f"The search returned errors: {info['pendingErrors']}"
+            if not info.get("messageCount"):
+                msg += ("\nNo messages were scanned, so the metadata at the start of the filter "
+                        "(_sourceCategory, _collector, _source) matched nothing in this time range. "
+                        "Check it in the Sumo Logic UI.")
+            raise SystemExit(c(msg, RED))
+
+        records, offset, total = [], 0, info.get("recordCount", 0)
+        while offset < total or offset == 0:
+            status, text, _ = api_call(base_url, "GET", f"{job_path}/records?offset={offset}&limit=10000",
+                                       access_id, access_key)
+            if status != 200:
+                raise SystemExit(c(f"Could not read search results (HTTP {status}): {error_summary(text)}", RED))
+            page = json.loads(text).get("records", [])
+            records.extend(r.get("map", {}) for r in page)
+            if not page:
+                break
+            offset += len(page)
+        return records
+    finally:
+        api_call(base_url, "DELETE", job_path, access_id, access_key)
+
+
+def write_batches_csv(rows):
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = Path.cwd() / f"deletion_batches_{stamp}.csv"
+    with open(out, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=BATCH_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+    return out
+
+
+def batches_from_search(base_url, access_id, access_key):
+    """Prompts for the filter, time range and batch settings, runs the search, returns
+    (csv_path, fieldnames, rows, query, by_receipt_time)."""
+    heading("Step 1: Data to delete")
+    print("Enter the filter expression that identifies the data to delete. It is used")
+    print("for the batching search and for every deletion request.")
+    print("Allowed operators include where, parse, matches, lookup, contains, in, if.")
+    print("Don't add timeslice or count; the batching lines are added for you.")
+    print()
+    print("Examples:")
+    print("  _collector=bulk_ingest_collector")
+    print("  _sourceCategory=prod/app/api AND _source=\"API Gateway Logs\"")
+    print("  _sourceCategory=prod/app/api | where severity = \"INFO\"")
+    print("  _sourceCategory=prod/app/api \"healthcheck\"")
+    print("  _sourceCategory=prod/app/api | parse \"user_id=*,\" as user_id | where user_id = \"test-user-01\"")
+    print()
+    print("Test the filter in the Sumo Logic UI over the same time range first.")
+    query = read_filter_expression()
+
+    time_type = ask_choice("Time type (the API supports Message Time and Receipt Time):",
+                           {"MessageTime": "Message Time", "ReceiptTime": "Receipt Time"}, "MessageTime")
+    by_receipt_time = time_type == "ReceiptTime"
+    parsing_mode = ask_choice("Parsing (Auto Parse extracts JSON fields such as severity automatically, "
+                              "like the UI):", {"AutoParse": "Auto Parse", "Manual": "Manual"}, "AutoParse")
+
+    heading("Step 2: Time range")
+    print("Enter From and To separately, or the whole range at the From prompt:")
+    print("  11/29/2026 7:13:01 AM to 12/02/2026 7:13:01 AM")
+    print("Accepted formats:")
+    print("  11/29/2026 7:13:01 AM     same format as the Sumo Logic time picker")
+    print("  2026-11-29 07:13:01       24-hour clock")
+    print("  2026-11-29T12:13:01Z      with Z or an offset like -05:00 (no time zone prompt)")
+    print("  now, -30m, -24h, -7d, -2w relative to now")
+    while True:
+        now_ms = int(time.time() * 1000)
+        try:
+            raw_from = ask("From")
+            parts = re.split(r"\s+to\s+", raw_from.strip(), maxsplit=1, flags=re.IGNORECASE)
+            if len(parts) == 2:
+                raw_from, raw_to = parts
+                print(f"To: {raw_to}")
+            else:
+                raw_to = ask("To", default="now")
+            from_val = parse_time_input(raw_from, now_ms)
+            to_val = parse_time_input(raw_to, now_ms)
+        except ValueError as e:
+            print(c(f"  {e}", YELLOW))
+            continue
+        if isinstance(from_val, datetime) or isinstance(to_val, datetime):
+            print("These times have no time zone. Enter 'local' for this computer's zone,")
+            print("UTC, or a name like America/New_York. Match the zone your Sumo Logic")
+            print("time picker uses.")
+            while True:
+                answer = ask(f"Time zone (local is {local_zone_label()})", default="local")
+                if answer.lower() == "local":
+                    zone = None
+                    break
+                try:
+                    zone = get_zone(answer)
+                    break
+                except ValueError as e:
+                    print(c(f"  {e}", YELLOW))
+            from_ms = naive_to_ms(from_val, zone) if isinstance(from_val, datetime) else from_val
+            to_ms = naive_to_ms(to_val, zone) if isinstance(to_val, datetime) else to_val
+        else:
+            from_ms, to_ms = from_val, to_val
+        if to_ms <= from_ms:
+            print(c("  'To' must be after 'From'.", YELLOW))
+            continue
+        if to_ms - from_ms > 366 * 86_400_000:
+            print(c("  Deletion requests can't span more than one year. Narrow the range.", YELLOW))
+            continue
+        break
+    print(f"  Range: {fmt_ms(from_ms)}  to  {fmt_ms(to_ms)}")
+
+    heading("Step 3: Batch settings")
+    while True:
+        batch_size = parse_int(ask("Max messages per request (900000 is base limit)", default=str(DEFAULT_BATCH_SIZE)))
+        if batch_size and batch_size > 0:
+            break
+        print(c("  Enter a positive whole number.", YELLOW))
+    if batch_size > DOC_MESSAGE_LIMIT:
+        print(c(f"  Over the documented {DOC_MESSAGE_LIMIT:,} limit. Confirm your org's limit first.", YELLOW))
+    slice_key = ask_choice("Timeslice (smaller slices split batches more precisely; "
+                           "larger slices run faster over long ranges):",
+                           {"1s": "1 second", "1m": "1 minute", "1h": "1 hour"}, "1s")
+
+    while True:
+        search_query = BATCH_QUERY_TEMPLATE.format(filter=query, slice=slice_key,
+                                                   batch_size=batch_size, slice_ms=SLICES[slice_key])
+        heading("Running batching search")
+        print(search_query)
+        print()
+        records = run_batch_search(base_url, access_id, access_key, search_query, from_ms, to_ms,
+                                   by_receipt_time, parsing_mode)
+        if not records:
+            raise SystemExit(c("The search found no matching messages in that range. Nothing to delete.", YELLOW))
+
+        # The Search Job API returns numbers as strings like "328477.0"; store them as whole numbers.
+        rows = []
+        for rec in records:
+            row = {k: str(rec.get(k, "")).strip() for k in BATCH_FIELDS}
+            for k in ("batch", "batch_size", "max_hour"):
+                n = parse_int(row[k])
+                if n is not None:
+                    row[k] = str(n)
+            rows.append(row)
+        rows.sort(key=lambda r: parse_int(r["batch"]) or 0)
+
+        too_dense = [r for r in rows if (parse_int(r["max_hour"]) or 0) > batch_size]
+        if not too_dense:
+            break
+
+        densest = max(parse_int(r["max_hour"]) or 0 for r in rows)
+        print(c(f"\n{len(too_dense)} batch(es) contain a single {slice_key} slice with more than "
+                f"{batch_size:,} messages.", YELLOW))
+        print(c("A slice can't be split, so each one has to fit inside a single request.", YELLOW))
+        for r in sorted(too_dense, key=lambda r: -(parse_int(r["max_hour"]) or 0))[:5]:
+            print(f"  {r['batch_start']}  {int(r['max_hour']):,} messages in one {slice_key} slice")
+        print(f"  Densest slice: {densest:,} messages.")
+
+        options = {}
+        smaller = {"1h": "1m", "1m": "1s"}.get(slice_key)
+        if smaller:
+            options["slice"] = f"Rerun with {smaller} slices (splits the busy periods more finely)"
+        if densest <= DOC_MESSAGE_LIMIT:
+            options["size"] = f"Rerun with a batch size of at least {densest:,}"
+        options["quit"] = "Stop and narrow the filter expression"
+        choice = ask_choice("What next?", options, next(iter(options)))
+        if choice == "slice":
+            slice_key = smaller
+        elif choice == "size":
+            while True:
+                default = min(max(DEFAULT_BATCH_SIZE, densest), DOC_MESSAGE_LIMIT)
+                n = parse_int(ask("Max messages per request", default=str(default)))
+                if n and n >= densest:
+                    batch_size = n
+                    break
+                print(c(f"  Must be at least {densest:,}.", YELLOW))
+            if batch_size > DOC_MESSAGE_LIMIT:
+                print(c(f"  Over the documented {DOC_MESSAGE_LIMIT:,} limit. Confirm your org's limit first.",
+                        YELLOW))
+        else:
+            raise SystemExit("Stopped. No deletion requests were created.")
+
+    total = sum(parse_int(r["batch_size"]) or 0 for r in rows)
+    out = write_batches_csv(rows)
+    print(c(f"  Found {total:,} messages in {len(rows)} batch(es).", GREEN))
+    print(f"  Batches saved to {out}")
+    print("  (kept as a record and for reruns; you don't need to open it)")
+    return str(out), BATCH_FIELDS, [(r, dict(r)) for r in rows], query, by_receipt_time, parsing_mode
+
+
+# ---------------------------------------------------------------------------
 # Main flow
 # ---------------------------------------------------------------------------
 def main():
-    parser = argparse.ArgumentParser(description="Create Sumo Logic deletion requests from a CSV of time ranges.")
+    parser = argparse.ArgumentParser(description="Create Sumo Logic deletion requests in bulk.")
     parser.add_argument("--dry-run", action="store_true", help="build and print payloads, send nothing")
     parser.add_argument("--check", action="store_true", help="verify endpoint and credentials, then exit")
+    parser.add_argument("--csv", metavar="PATH", help="skip the search and load batches from a CSV")
     args = parser.parse_args()
 
     print("=" * 64)
@@ -378,22 +710,65 @@ def main():
     if args.check:
         sys.exit(run_check())
 
-    # Step 1: CSV
-    heading("Step 1: CSV file")
-    print("Enter the full path to the exported CSV. You can drag the file into this window.")
-    while True:
-        csv_path = ask("CSV path").strip().strip("'\"").replace("\\ ", " ")
-        csv_path = os.path.expanduser(csv_path)
-        if os.path.isfile(csv_path):
-            break
-        print(c(f"  File not found: {csv_path}", YELLOW))
-    fieldnames, rows = load_csv(csv_path)
-    print(f"  Loaded {len(rows)} row(s) from {os.path.basename(csv_path)}")
+    base_url = access_id = access_key = None
+    tz = timezone.utc
 
-    # Step 2: Naming
-    heading("Step 2: Naming convention")
+    if args.csv:
+        mode = "csv"
+    else:
+        heading("Where do the batches come from?")
+        mode = ask_choice("", {"search": "Run the batching search in Sumo Logic now",
+                               "csv": "Load a CSV exported earlier"}, "search")
+
+    if mode == "search":
+        base_url = choose_deployment()
+        access_id, access_key = get_credentials()
+        csv_path, fieldnames, rows, query, by_receipt_time, parsing_mode = batches_from_search(
+            base_url, access_id, access_key)
+    else:
+        heading("Step 1: CSV file")
+        print("Enter the full path to the exported CSV. You can drag the file into this window.")
+        while True:
+            csv_path = (args.csv or ask("CSV path")).strip().strip("'\"").replace("\\ ", " ")
+            csv_path = os.path.expanduser(csv_path)
+            if os.path.isfile(csv_path):
+                break
+            print(c(f"  File not found: {csv_path}", YELLOW))
+            args.csv = None
+        fieldnames, rows = load_csv(csv_path)
+        print(f"  Loaded {len(rows)} row(s) from {os.path.basename(csv_path)}")
+
+        heading("Step 2: Filter expression")
+        print("Enter the filter expression that identifies the data to delete. The same")
+        print("expression is used for every request; only the time range changes per row.")
+        print("Use the same filter as the search that produced the CSV.")
+        print("Allowed operators include where, parse, matches, lookup, contains, in, if.")
+        query = read_filter_expression()
+        time_type = ask_choice("Timestamp the CSV time ranges refer to "
+                               "(the API supports Message Time and Receipt Time):",
+                               {"MessageTime": "Message Time", "ReceiptTime": "Receipt Time"}, "MessageTime")
+        by_receipt_time = time_type == "ReceiptTime"
+
+        needs_tz = any(
+            not is_epoch(r[col]) and not r[col].upper().endswith("Z") and "+" not in r[col][10:]
+            and "-" not in r[col][10:]
+            for _, r in rows for col in ("batch_start", "batch_end") if r.get(col)
+        )
+        if needs_tz:
+            print("Some CSV timestamps have no time zone offset.")
+            while True:
+                tz_name = ask("Time zone for those timestamps, as a name like UTC or America/New_York",
+                              default="UTC")
+                try:
+                    tz = get_zone(tz_name)
+                    break
+                except ValueError as e:
+                    print(c(f"  {e}", YELLOW))
+
+    # Naming
+    heading("Request naming")
     print("Enter the base name every request will share. The script adds")
-    print("-PART1, -PART2, -PART3 and so on to the end of it, in CSV row order.")
+    print("-PART1, -PART2, -PART3 and so on to the end of it, in batch order.")
     print("Example: base name 'origin-1234-2026004-MAY' produces")
     print("  origin-1234-2026004-MAY-PART1")
     print("  origin-1234-2026004-MAY-PART2")
@@ -409,8 +784,8 @@ def main():
             break
         print(c(f"  Names can be at most {MAX_NAME_LEN} characters; '{longest}' is {len(longest)}.", YELLOW))
 
-    # Step 3: Reason
-    heading("Step 3: Reason")
+    # Reason
+    heading("Reason")
     print("Enter the reason for these deletions. It is added as the description")
     print("(the Reason field) on every request, and approvers will see it.")
     while True:
@@ -419,48 +794,10 @@ def main():
             break
         print(c(f"  The reason can be at most {MAX_REASON_LEN} characters (yours is {len(reason)}).", YELLOW))
 
-    # Step 4: Filter expression
-    heading("Step 4: Filter expression")
-    print("Enter the filter expression that identifies the data to delete. The same")
-    print("expression is used for every request; only the time range changes per row.")
-    print("Allowed operators include where, parse, matches, lookup, contains, in, if.")
-    print("Paste it on one line, or enter several lines and finish with an empty line.")
-    lines = []
-    while True:
-        line = input("> " if not lines else "  ")
-        if not line.strip():
-            if lines:
-                break
-            print(c("  A filter expression is required.", YELLOW))
-            continue
-        lines.append(line.rstrip())
-    query = "\n".join(lines)
-    if len(query) > MAX_QUERY_LEN:
-        raise SystemExit(c(f"Filter expression is {len(query)} characters; the API limit is {MAX_QUERY_LEN}.", RED))
-
-    # Step 5: Options
-    heading("Step 5: Options")
-    parsing_mode = ask_choice("Parsing:", {"AutoParse": "Auto Parse", "Manual": "Manual"}, "AutoParse")
-    time_type = ask_choice("Timestamp the CSV time ranges refer to "
-                           "(the API supports Message Time and Receipt Time):",
-                           {"MessageTime": "Message Time", "ReceiptTime": "Receipt Time"}, "MessageTime")
-    by_receipt_time = time_type == "ReceiptTime"
-
-    needs_tz = any(
-        not is_epoch(r[col]) and not r[col].upper().endswith("Z") and "+" not in r[col][10:]
-        and "-" not in r[col][10:]
-        for _, r in rows for col in ("batch_start", "batch_end") if r.get(col)
-    )
-    tz = timezone.utc
-    if needs_tz:
-        print("Some CSV timestamps have no time zone offset.")
-        while True:
-            tz_name = ask("Time zone for those timestamps, as a name like UTC or America/New_York", default="UTC")
-            try:
-                tz = get_zone(tz_name)
-                break
-            except ValueError as e:
-                print(c(f"  {e}", YELLOW))
+    # Parsing
+    if mode == "csv":
+        heading("Options")
+        parsing_mode = ask_choice("Parsing:", {"AutoParse": "Auto Parse", "Manual": "Manual"}, "AutoParse")
 
     # Build payloads
     payloads, problems = [], []
@@ -485,7 +822,7 @@ def main():
         print(c("\nThese rows can't be used:", RED))
         for p in problems:
             print(f"  {p}")
-        raise SystemExit(c("Fix the CSV and run again. Nothing was sent.", RED))
+        raise SystemExit(c("Fix the input and run again. Nothing was sent.", RED))
 
     # Summary
     heading("Summary")
@@ -495,7 +832,7 @@ def main():
     print(f"  Time span:    {fmt_ms(span_start)}  to  {fmt_ms(span_end)}")
     total = sum(p[2] for p in payloads if p[2] is not None)
     if total:
-        print(f"  Messages:     {total:,} (from batch_size)")
+        print(f"  Messages:     {total:,}")
     print(f"  Parsing:      {parsing_mode}    Time type: {'Receipt Time' if by_receipt_time else 'Message Time'}")
     print(f"  Filter:       {query if len(query) < 200 else query[:200] + '...'}")
 
@@ -503,17 +840,19 @@ def main():
         heading("DRY RUN: payloads that would be sent")
         for _, _, _, p in payloads:
             print(json.dumps(p, indent=2))
-        print(c(f"\nDry run complete. {len(payloads)} payload(s) built, nothing sent.", GREEN))
+        print(c(f"\nDry run complete. {len(payloads)} payload(s) built, no deletion requests sent.", GREEN))
         return
 
-    base_url = choose_deployment()
-    access_id, access_key = get_credentials()
+    if base_url is None:
+        base_url = choose_deployment()
+        access_id, access_key = get_credentials()
 
     est = (len(payloads) - 1) * SECONDS_BETWEEN_CREATES
     print(f"\nThis will create {len(payloads)} deletion request(s) at {base_url}.")
     print(f"Estimated time: about {est // 60} min {est % 60} s. Nothing is deleted until the requests are approved.")
+    print("Once approved, deleted data cannot be recovered.")
     if not ask_yes_no("Create them now?"):
-        print("Cancelled. Nothing was sent.")
+        print("Cancelled. No deletion requests were sent.")
         return
 
     # Create
@@ -545,10 +884,11 @@ def main():
     if failed:
         out = write_failed_csv(csv_path, fieldnames, failed)
         print(c(f"  Failed rows written to: {out}", YELLOW))
-        print("  Fix the cause, then rerun with that file. Set the starting part number")
-        print("  to match the first failed part so names stay in sequence.")
+        print("  Fix the cause, then rerun with --csv and that file. Set the starting part")
+        print("  number to match the first failed part so names stay in sequence.")
     if created:
         print("  Approve the requests on the Deletion Requests page in Sumo Logic.")
+
 
 
 if __name__ == "__main__":
